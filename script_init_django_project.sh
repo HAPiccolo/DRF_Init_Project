@@ -3,6 +3,14 @@
 set -Eeuo pipefail
 
 # =========================
+# Flags
+# =========================
+ENVIRONMENT="dev"
+if [[ "${1:-}" == "--prod" ]]; then
+    ENVIRONMENT="prod"
+fi
+
+# =========================
 # Colores
 # =========================
 RED='\033[0;31m'
@@ -16,7 +24,7 @@ NC='\033[0m'
 # =========================
 trap 'echo -e "${RED}Error en la línea $LINENO: comando \"$BASH_COMMAND\"${NC}"' ERR
 
-echo -e "${BLUE}=== Creador de proyectos Django ===${NC}"
+echo -e "${BLUE}=== Creador de proyectos Django ($ENVIRONMENT) ===${NC}"
 
 # =========================
 # Inputs
@@ -35,46 +43,65 @@ fi
 PROJECT_PATH="$BASE_PATH/$PROJECT_NAME"
 
 if [[ -d "$PROJECT_PATH" ]]; then
-    echo -e "${RED}La carpeta $PROJECT_PATH ya existe. Abortando para evitar sobrescritura.${NC}"
+    echo -e "${RED}La carpeta $PROJECT_PATH ya existe.${NC}"
     exit 1
 fi
 
 # =========================
 # Creación del proyecto
 # =========================
-echo -e "${YELLOW}Creando carpeta del proyecto...${NC}"
 mkdir -p "$PROJECT_PATH"
 cd "$PROJECT_PATH"
 
-echo -e "${YELLOW}Creando entorno virtual...${NC}"
-python3 -m venv venv
+virtualenv venv
 source venv/bin/activate
 
-echo -e "${YELLOW}Instalando dependencias...${NC}"
 pip install --upgrade pip
-pip install django djangorestframework djangorestframework-simplejwt
+pip install django djangorestframework djangorestframework-simplejwt python-decouple
 
-echo -e "${YELLOW}Creando proyecto Django (config)...${NC}"
 django-admin startproject config .
 
-# =========================
-# Settings estructurados
-# =========================
-echo -e "${YELLOW}Configurando estructura de settings...${NC}"
+mkdir -p static templates media
 
+# =========================
+# .env
+# =========================
+cat << 'EOF' > .env
+DJANGO_SECRET_KEY=changeme-super-secret
+DJANGO_DEBUG=True
+DJANGO_ALLOWED_HOSTS=127.0.0.1,localhost
+DATABASE_URL=db.sqlite3
+EOF
+
+# =========================
+# .gitignore
+# =========================
+cat << 'EOF' > .gitignore
+venv/
+.env
+media/
+__pycache__/
+*.sqlite3
+EOF
+
+# =========================
+# Settings
+# =========================
 mkdir -p config/settings
 touch config/settings/__init__.py
 
 cat << 'EOF' > config/settings/base.py
 from pathlib import Path
+from decouple import config, Csv
+from datetime import timedelta
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
-SECRET_KEY = 'dev-secret-key'
+SECRET_KEY = config('DJANGO_SECRET_KEY')
 
-DEBUG = False
+DEBUG = config('DJANGO_DEBUG', cast=bool)
 
-ALLOWED_HOSTS = []
+ALLOWED_HOSTS = config('DJANGO_ALLOWED_HOSTS', cast=Csv())
 
 BASE_APPS = [
     'django.contrib.admin',
@@ -90,7 +117,8 @@ THIRDS_APPS = [
     'rest_framework.authtoken',
 ]
 
-MAIN_APPS = []
+MAIN_APPS = [
+]
 
 INSTALLED_APPS = BASE_APPS + THIRDS_APPS + MAIN_APPS
 
@@ -123,63 +151,83 @@ TEMPLATES = [
 ]
 
 WSGI_APPLICATION = 'config.wsgi.application'
+ASGI_APPLICATION = 'config.asgi.application'
 
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
+        'NAME': BASE_DIR / config('DATABASE_URL', default='db.sqlite3'),
     }
 }
+
 
 LANGUAGE_CODE = 'es-ar'
 TIME_ZONE = 'America/Argentina/Buenos_Aires'
 USE_I18N = True
 USE_TZ = True
 
-STATIC_URL = 'static/'
+STATIC_URL = '/static/'
+STATICFILES_DIRS = [BASE_DIR / 'static']
+STATIC_ROOT = BASE_DIR / 'staticfiles'
+
+MEDIA_URL = '/media/'
+MEDIA_ROOT = BASE_DIR / 'media'
+
+REST_FRAMEWORK = {
+    'DEFAULT_AUTHENTICATION_CLASSES': (
+        'rest_framework_simplejwt.authentication.JWTAuthentication',
+    ),
+}
+
+SIMPLE_JWT = {
+    'ACCESS_TOKEN_LIFETIME': timedelta(minutes=60),
+    'REFRESH_TOKEN_LIFETIME': timedelta(days=1),
+}
+
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 EOF
 
 cat << 'EOF' > config/settings/dev.py
 from .base import *
-
 DEBUG = True
 EOF
 
 cat << 'EOF' > config/settings/prod.py
 from .base import *
-
 DEBUG = False
-ALLOWED_HOSTS = ['your-domain.com']
 EOF
 
 rm config/settings.py
 
 # =========================
-# Ajustar manage.py
+# Settings activos
 # =========================
-sed -i "s/config.settings/config.settings.dev/" manage.py
+sed -i "s/config.settings/config.settings.$ENVIRONMENT/" manage.py
+sed -i "s/config.settings/config.settings.$ENVIRONMENT/" config/wsgi.py
+sed -i "s/config.settings/config.settings.$ENVIRONMENT/" config/asgi.py
 
 # =========================
-# Creación de apps
+# Apps
 # =========================
-echo -e "${YELLOW}== Creación de aplicaciones ==${NC}"
+
+mkdir -p apps
+
+touch apps/__init__.py
 
 while true; do
     read -p "¿Querés crear una app? (s/n): " RESP
     [[ "$RESP" != "s" ]] && break
 
     read -p "Nombre de la app: " APP_NAME
+    
+    python manage.py startapp "$APP_NAME" "apps/$APP_NAME"
+    
+    # Corregir apps.py (nombre completo del módulo)
+    sed -i "s|name = '${APP_NAME}'|name = 'apps.${APP_NAME}'|" "apps/$APP_NAME/apps.py"
 
-    echo -e "${YELLOW}Creando app ${APP_NAME}...${NC}"
-    python manage.py startapp "$APP_NAME"
-
-    sed -i "/MAIN_APPS = \[/a\    '${APP_NAME}'," config/settings/base.py
+    # Registra apps.py
+    sed -i "/MAIN_APPS = \[/a\    'apps.${APP_NAME}'," config/settings/base.py
 done
 
-# =========================
-# Fin
-# =========================
-echo -e "${GREEN}Proyecto Django creado correctamente en:${NC} $PROJECT_PATH"
-echo -e "${GREEN}Settings activos: config.settings.dev${NC}"
+echo -e "${GREEN}Proyecto Django listo (${ENVIRONMENT})${NC}"
 
